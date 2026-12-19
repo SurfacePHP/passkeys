@@ -119,18 +119,11 @@ static NSData *decodeURL(NSString *text) {
 @end
 
 static NSDictionary *dispatch(NSString *operation, NSDictionary *payload) {
-    __block NSDictionary *response;
-    void (^work)(void) = ^{
-        if ([operation isEqual:@"poll"]) { response = poll_request(payload); return; }
-        NSString *token = begin_request();
-        if (!token) { response = failure(@"busy"); return; }
+    return submit(operation, payload, ^(NSString *token) {
         static SurfacePasskeys *keys;
         if (!keys) keys = [SurfacePasskeys new];
         [keys start:operation args:payload done:^(id value, NSString *reason) {
             finish_request(token, reason ? failure(reason) : success(value));
         }];
-        response = success(@{@"request":token});
-    };
-    if (NSThread.isMainThread) work(); else dispatch_sync(dispatch_get_main_queue(),work);
-    return response;
+    });
 }
