@@ -1,0 +1,21 @@
+{
+    "name": "surfacephp/passkeys",
+    "description": "Passkeys via Android Credential Manager and Apple AuthenticationServices",
+    "license": "MIT",
+    "require": {"php": "^8.4", "surfacephp/surface": ">=0.5.0 <2.0"},
+    "autoload": {"psr-4": {"Surface\\Passkeys\\": "src/"}},
+    "extra": {
+        "surfacephp": {
+            "plugin": "passkeys",
+            "android": {
+                "class": "dev.surfacephp.plugins.passkeys.Passkeys",
+                "sources": "android",
+                "maven": [
+                    "androidx.credentials:credentials:1.5.0",
+                    "androidx.credentials:credentials-play-services-auth:1.5.0"
+                ]
+            },
+            "ios": {"frameworks": ["AuthenticationServices"]}
+        }
+    }
+}
