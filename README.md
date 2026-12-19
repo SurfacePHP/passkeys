@@ -57,3 +57,13 @@ exclusion lists or external hardware keys on iOS.
 Run `php tests/contract.php /path/to/surface/autoload.php` for the PHP
 contract with a fake host. Device checks require signed apps, domain
 associations and a real WebAuthn backend.
+
+
+## Additional platforms
+
+macOS 13+: build with `bash native/macos/build.sh /absolute/path/libsurface_plugin_passkeys.dylib`. Sign the app with Associated Domains (`webcredentials:`) for the relying party and include its team and bundle ID in the website association file. Use an active window. Server verification remains mandatory.
+
+
+## Desktop support
+
+Build native/linux or native/windows with `SURFACE_PASSKEYS_RP_ID=login.example.com cargo build --release` for your own domain. The relying party is fixed at compile time. Windows uses the foreground window and WebAuthn API. Linux requires libfido2 1.17 development headers and a single attached security key with built-in user verification; no PIN prompt or account picker. Use only in trusted signed apps. The native client supplies the HTTPS origin; it is not proof of app identity. Always verify the challenge, RP, origin, flags and response on the server.
