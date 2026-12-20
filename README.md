@@ -1,12 +1,21 @@
-# SurfacePHP Passkeys
+<p align="center">
+  <a href="https://github.com/SurfacePHP/surface"><img src="docs/banner.svg" alt="SurfacePHP Passkeys" width="100%"></a>
+</p>
+
+<p align="center"><strong>Passkeys via Android Credential Manager and Apple AuthenticationServices</strong></p>
+
+<p align="center">
+  <a href="https://packagist.org/packages/surfacephp/passkeys"><img alt="Packagist downloads" src="https://img.shields.io/packagist/dt/surfacephp/passkeys?style=flat-square&amp;logo=packagist"></a>
+</p>
+
+<p align="center"><a href="LICENSE">MIT</a> · <a href="https://opencollective.com/surfacephp">Sponsor SurfacePHP</a></p>
 
 Native passkey creation and sign-in using Android Credential Manager and
 Apple AuthenticationServices. Requires a custom mobile build with SurfacePHP
 0.5.0+ and a WebAuthn backend. No Surface Go support.
 
 ```sh
-composer config repositories.passkeys vcs https://github.com/SurfacePHP/passkeys.git
-composer require surfacephp/passkeys:dev-main
+composer require surfacephp/passkeys
 ```
 
 ## Domain association
