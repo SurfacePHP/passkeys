@@ -52,6 +52,10 @@ public final class Passkeys implements SurfacePlugin {
     }
 
     @Override public void call(Activity host, String op, JSONObject args, Consumer<JSONObject> done) {
+        if (("register".equals(op) || "authenticate".equals(op)) && !Challenge.valid(args.opt("challenge"))) {
+            done.accept(result(null, "invalid_request"));
+            return;
+        }
         if (active != null) { done.accept(result(null, "busy")); return; }
         Pending request = new Pending(done);
         active = request;
