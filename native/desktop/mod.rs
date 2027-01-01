@@ -1,4 +1,8 @@
 mod abi;
+mod settings;
+#[cfg(windows)]
+#[path = "../windows/webauthn.rs"]
+mod webauthn;
 
 use serde_json::{json, Value};
 use std::{
@@ -6,38 +10,101 @@ use std::{
         mpsc::{self, Receiver, TryRecvError},
         Mutex,
     },
-    time::Instant,
+    thread::JoinHandle,
+    time::{Duration, Instant},
 };
 type Reply = Result<Value, String>;
 struct Job {
     id: String,
     start: Instant,
     rx: Receiver<Reply>,
+    thread: JoinHandle<()>,
+    cancelled: bool,
 }
 static JOB: Mutex<Option<Job>> = Mutex::new(None);
+#[cfg(target_os = "linux")]
+extern "C" {
+    fn key_begin();
+    fn key_cancel();
+}
+#[cfg(windows)]
+static CANCELLATION: Mutex<Option<(windows::core::GUID, webauthn::Cancel)>> = Mutex::new(None);
+#[cfg(windows)]
+static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+impl Job {
+    fn cancel(&mut self) {
+        self.cancelled = true;
+        #[cfg(target_os = "linux")]
+        unsafe {
+            key_cancel();
+        }
+        #[cfg(windows)]
+        {
+            STOP.store(true, std::sync::atomic::Ordering::Release);
+            let token = CANCELLATION.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((id, cancel)) = token.as_ref() {
+                unsafe {
+                    let _ = cancel(id);
+                }
+            }
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn surface_plugin_shutdown() {
+    let mut slot = JOB.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(job) = slot.as_mut() else {
+        return;
+    };
+    job.cancel();
+    let start = Instant::now();
+    while !job.thread.is_finished() && start.elapsed() < Duration::from_secs(1) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if job.thread.is_finished() {
+        if let Some(job) = slot.take() {
+            let _ = job.thread.join();
+        }
+    }
+}
+
 fn dispatch(op: &str, p: &Value) -> Reply {
     let mut slot = JOB.lock().map_err(|_| "worker unavailable")?;
     if op == "poll" {
         let job = slot
-            .as_ref()
-            .filter(|j| p["request"] == j.id)
+            .as_mut()
+            .filter(|j| !j.cancelled && p["request"] == j.id)
             .ok_or("unknown request")?;
         let result = match job.rx.try_recv() {
             Ok(v) => v.map(|v| json!({"done":true,"value":v})),
-            Err(TryRecvError::Empty) if job.start.elapsed().as_secs() < 600 => {
+            Err(TryRecvError::Empty) if job.start.elapsed().as_secs() < 90 => {
                 return Ok(json!({"done":false}))
             }
-            _ => Err("worker interrupted or timed out".into()),
+            _ => {
+                job.cancel();
+                return Err("worker interrupted or timed out".into());
+            }
         };
         *slot = None;
         return result;
     }
-    if slot
-        .as_ref()
-        .is_some_and(|j| j.start.elapsed().as_secs() < 600)
-    {
-        return Err("busy".into());
+    if let Some(job) = slot.as_mut() {
+        if !job.cancelled && job.start.elapsed().as_secs() < 90 {
+            return Err("busy".into());
+        }
+        if !job.thread.is_finished() {
+            job.cancel();
+            return Err("busy".into());
+        }
     }
+    #[cfg(target_os = "linux")]
+    unsafe {
+        key_begin();
+    }
+    #[cfg(windows)]
+    STOP.store(false, std::sync::atomic::Ordering::Release);
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let id = NEXT
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -45,7 +112,7 @@ fn dispatch(op: &str, p: &Value) -> Reply {
     let (tx, rx) = mpsc::channel();
     let op = op.to_owned();
     let p = p.clone();
-    std::thread::Builder::new()
+    let thread = std::thread::Builder::new()
         .spawn(move || {
             let _ = tx.send(perform(&op, &p).map_err(|e| e.to_string()));
         })
@@ -53,6 +120,8 @@ fn dispatch(op: &str, p: &Value) -> Reply {
     *slot = Some(Job {
         id: id.clone(),
         rx,
+        thread,
+        cancelled: false,
         start: Instant::now(),
     });
     Ok(json!({"request":id}))
@@ -62,7 +131,7 @@ type Outcome<T = Value> = Result<T, Box<dyn std::error::Error>>;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as b64, Engine};
 fn text<'a>(v: &'a Value) -> Outcome<&'a str> {
     Ok(v.as_str()
-        .filter(|v| !v.is_empty() && v.len() <= 256 && !v.contains('\0'))
+        .filter(|v| !v.trim().is_empty() && v.len() <= 256 && !v.chars().any(char::is_control))
         .ok_or("invalid name")?)
 }
 fn perform(op: &str, p: &Value) -> Outcome {
@@ -71,10 +140,22 @@ fn perform(op: &str, p: &Value) -> Outcome {
         "authenticate" => false,
         _ => return Err("unknown operation".into()),
     };
-    let domain =
-        option_env!("SURFACE_PASSKEYS_RP_ID").ok_or("rebuild with SURFACE_PASSKEYS_RP_ID")?;
+    let config = settings::read("passkeys")?;
+    let compiled = option_env!("SURFACE_PASSKEYS_RP_ID");
+    let configured = config["rpId"].as_str();
+    if compiled.is_some() && configured.is_some() && compiled != configured {
+        return Err("relying party conflicts with compiled setting".into());
+    }
+    let domain = configured
+        .or(compiled)
+        .ok_or("build the app with SURFACE_PASSKEYS_RP_ID")?;
     if domain != text(if create { &p["rp"]["id"] } else { &p["rpId"] })?
         || !domain.contains('.')
+        || domain.len() > 253
+        || !domain
+            .rsplit('.')
+            .next()
+            .is_some_and(|v| v.starts_with(|c: char| c.is_ascii_lowercase()))
         || !domain.split('.').all(|s| {
             !s.is_empty()
                 && s.len() <= 63
@@ -114,6 +195,10 @@ fn perform(op: &str, p: &Value) -> Outcome {
         }
     }
     let (id, mut response) = platform(create, domain, p, &mut client, &mut ids)?;
+    let raw = b64.decode(&id)?;
+    if !(1..=1023).contains(&raw.len()) || (!create && !ids.is_empty() && !ids.contains(&raw)) {
+        return Err("unexpected credential".into());
+    }
     response["clientDataJSON"] = json!(b64.encode(client));
     Ok(
         json!({"id":id,"rawId":id,"type":"public-key","clientExtensionResults":{},"response":response}),
@@ -137,6 +222,7 @@ fn platform(
         core::{HSTRING, PCWSTR},
         Win32::{Networking::WindowsWebServices::*, UI::WindowsAndMessaging::*},
     };
+    let api = webauthn::Api::load()?;
     let rp = HSTRING::from(domain);
     let data = WEBAUTHN_CLIENT_DATA {
         dwVersion: 1,
@@ -150,6 +236,21 @@ fn platform(
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
         if pid != std::process::id() {
             return Err("app must be foreground".into());
+        }
+        let mut cancellation = windows::core::GUID::zeroed();
+        (api.new_id)(&mut cancellation).ok()?;
+        struct Clear;
+        impl Drop for Clear {
+            fn drop(&mut self) {
+                *CANCELLATION.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+        }
+        // This guard drops before `api`. A cancellation holds the lock until
+        // the OS call has returned, so it cannot outlive the loaded DLL.
+        let _clear = Clear;
+        *CANCELLATION.lock().map_err(|_| "worker unavailable")? = Some((cancellation, api.cancel));
+        if STOP.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("cancelled".into());
         }
         if create {
             let name = HSTRING::from(text(&p["rp"]["name"])?);
@@ -179,25 +280,20 @@ fn platform(
                 pCredentialParameters: &mut alg,
             };
             let opts = WEBAUTHN_AUTHENTICATOR_MAKE_CREDENTIAL_OPTIONS {
-                dwVersion: 1,
+                dwVersion: WEBAUTHN_AUTHENTICATOR_MAKE_CREDENTIAL_OPTIONS_VERSION_2,
+                pCancellationId: &mut cancellation,
                 dwTimeoutMilliseconds: 60000,
                 bRequireResidentKey: true.into(),
                 dwUserVerificationRequirement: WEBAUTHN_USER_VERIFICATION_REQUIREMENT_REQUIRED,
                 dwAttestationConveyancePreference: WEBAUTHN_ATTESTATION_CONVEYANCE_PREFERENCE_NONE,
                 ..Default::default()
             };
-            let raw = WebAuthNAuthenticatorMakeCredential(
-                hwnd,
-                &info,
-                &user,
-                &params,
-                &data,
-                Some(&opts),
-            )?;
+            let mut raw = std::ptr::null_mut();
+            (api.make)(hwnd, &info, &user, &params, &data, &opts, &mut raw).ok()?;
             let r = raw.as_ref().ok_or("invalid response")?;
             let id = bytes(r.pbCredentialId, r.cbCredentialId);
             let att = bytes(r.pbAttestationObject, r.cbAttestationObject);
-            WebAuthNFreeCredentialAttestation(Some(raw));
+            (api.free_credential)(raw);
             Ok((id?, json!({"attestationObject":att?})))
         } else {
             let mut allowed: Vec<_> = ids
@@ -210,7 +306,8 @@ fn platform(
                 })
                 .collect();
             let opts = WEBAUTHN_AUTHENTICATOR_GET_ASSERTION_OPTIONS {
-                dwVersion: 1,
+                dwVersion: WEBAUTHN_AUTHENTICATOR_GET_ASSERTION_OPTIONS_VERSION_3,
+                pCancellationId: &mut cancellation,
                 dwTimeoutMilliseconds: 60000,
                 dwUserVerificationRequirement: WEBAUTHN_USER_VERIFICATION_REQUIREMENT_REQUIRED,
                 CredentialList: WEBAUTHN_CREDENTIALS {
@@ -223,7 +320,8 @@ fn platform(
                 },
                 ..Default::default()
             };
-            let raw = WebAuthNAuthenticatorGetAssertion(hwnd, &rp, &data, Some(&opts))?;
+            let mut raw = std::ptr::null_mut();
+            (api.get)(hwnd, PCWSTR(rp.as_ptr()), &data, &opts, &mut raw).ok()?;
             let r = raw.as_ref().ok_or("invalid response")?;
             let id = bytes(r.Credential.pbId, r.Credential.cbId);
             let auth = bytes(r.pbAuthenticatorData, r.cbAuthenticatorData);
@@ -231,7 +329,7 @@ fn platform(
             let handle = (r.cbUserId > 0)
                 .then(|| bytes(r.pbUserId, r.cbUserId))
                 .transpose();
-            WebAuthNFreeAssertion(raw);
+            (api.free_assertion)(raw);
             Ok((
                 id?,
                 json!({"authenticatorData":auth?,"signature":sig?,"userHandle":handle?}),
@@ -287,7 +385,7 @@ fn platform(
         .collect();
     let mut output = vec![0u8; 4 * 65536];
     let mut sizes = [0u32; 4];
-    if unsafe {
+    let status = unsafe {
         key_call(
             create as i32,
             domain.as_ptr(),
@@ -299,15 +397,26 @@ fn platform(
             output.as_mut_ptr(),
             sizes.as_mut_ptr(),
         )
-    } != 0
-    {
-        return Err("FIDO2 operation failed or unavailable".into());
+    };
+    match status {
+        0 => (),
+        -2 => return Err("cancelled".into()),
+        -3 => return Err("FIDO2 operation timed out".into()),
+        _ => return Err("FIDO2 operation failed or unavailable".into()),
+    }
+    if sizes.iter().any(|&n| n > 65535) || sizes[3] > 64 {
+        return Err("invalid platform response".into());
     }
     let field = |i: usize| unsafe { bytes(output[i * 65536..].as_ptr(), sizes[i]) };
     let id = field(0)?;
     if create {
         let mut auth = output[65536..65536 + sizes[1] as usize].to_vec();
-        if auth.len() < 55 || auth[32] & 0x45 != 0x45 {
+        let length = sizes[0] as usize;
+        if auth.len() <= 55 + length
+            || auth[32] & 0x45 != 0x45
+            || u16::from_be_bytes([auth[53], auth[54]]) as usize != length
+            || auth[55..55 + length] != output[..length]
+        {
             return Err("invalid registration".into());
         }
         auth[37..53].fill(0);

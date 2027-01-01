@@ -1,2 +1,2 @@
-#[path="../desktop/mod.rs"]
+#[path = "../desktop/mod.rs"]
 mod desktop;

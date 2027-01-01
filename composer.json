@@ -8,6 +8,7 @@
     "extra": {
         "surfacephp": {
             "plugin": "passkeys",
+            "desktopSettings": ["rpId"],
             "android": {
                 "class": "dev.surfacephp.plugins.passkeys.Passkeys",
                 "sources": "android",

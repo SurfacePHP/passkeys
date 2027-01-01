@@ -8,21 +8,17 @@ import androidx.credentials.*;
 import androidx.credentials.exceptions.*;
 import dev.surfacephp.app.SurfacePlugin;
 import java.util.function.Consumer;
+import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
 public final class Passkeys implements SurfacePlugin {
     private Pending active;
+    private boolean destroyed;
 
-    private static JSONObject result(String json, String error) {
-        if (json != null) {
-            try {
-                return new JSONObject().put("ok", true).put("value", new JSONObject(json));
-            } catch (JSONException invalid) {
-                error = "invalid_credential";
-            }
-        }
+    private static JSONObject result(JSONObject value, String error) {
         try {
+            if (value != null) return new JSONObject().put("ok", true).put("value", value);
             return new JSONObject().put("ok", false).put("error", error);
         } catch (JSONException impossible) {
             throw new AssertionError(impossible);
@@ -30,38 +26,59 @@ public final class Passkeys implements SurfacePlugin {
     }
 
     private final class Pending {
-        final Consumer<JSONObject> done;
+        Consumer<JSONObject> done;
+        final JSONArray allowed;
         final CancellationSignal signal = new CancellationSignal();
         final Handler main = new Handler(Looper.getMainLooper());
-        final Runnable timeout = () -> {
-            finish(null, "timeout");
-            signal.cancel();
-        };
+        final Runnable timeout = () -> cancel("timeout");
 
-        Pending(Consumer<JSONObject> done) {
+        Pending(Consumer<JSONObject> done, JSONArray allowed) {
             this.done = done;
+            this.allowed = allowed;
             main.postDelayed(timeout, 240000);
+        }
+
+        void cancel(String reason) {
+            if (active != this) return;
+            finish(null, reason);
+            try { signal.cancel(); } catch (RuntimeException ignored) {}
         }
 
         void finish(String json, String error) {
             if (active != this) return;
             active = null;
             main.removeCallbacks(timeout);
-            done.accept(result(json, error));
+            JSONObject value = null;
+            if (error == null) {
+                try { value = CredentialData.response(json, allowed); }
+                catch (JSONException | RuntimeException invalid) { /* Omit response data. */ }
+                if (value == null) error = "invalid_credential";
+            }
+            Consumer<JSONObject> callback = done;
+            done = null;
+            callback.accept(result(value, error));
         }
     }
 
+    @Override public void onHostDestroyed() {
+        destroyed = true;
+        if (active != null) active.cancel("cancelled");
+    }
+
     @Override public void call(Activity host, String op, JSONObject args, Consumer<JSONObject> done) {
-        if (("register".equals(op) || "authenticate".equals(op)) && !Challenge.valid(args.opt("challenge"))) {
+        if (destroyed) { done.accept(result(null, "cancelled")); return; }
+        boolean registration = "register".equals(op);
+        if (!registration && !"authenticate".equals(op)) { done.accept(result(null, "unknown_operation")); return; }
+        if (!CredentialData.valid(args, registration)) {
             done.accept(result(null, "invalid_request"));
             return;
         }
         if (active != null) { done.accept(result(null, "busy")); return; }
-        Pending request = new Pending(done);
+        Pending request = new Pending(done, registration ? null : args.optJSONArray("allowCredentials"));
         active = request;
         try {
             CredentialManager manager = CredentialManager.create(host);
-            if ("register".equals(op)) {
+            if (registration) {
                 manager.createCredentialAsync(host, new CreatePublicKeyCredentialRequest(args.toString()),
                         request.signal, host.getMainExecutor(),
                         new CredentialManagerCallback<CreateCredentialResponse, CreateCredentialException>() {
@@ -75,13 +92,13 @@ public final class Passkeys implements SurfacePlugin {
                                 ? "cancelled" : "registration_failed");
                     }
                 });
-            } else if ("authenticate".equals(op)) {
+            } else {
                 GetCredentialRequest options = new GetCredentialRequest.Builder()
                         .addCredentialOption(new GetPublicKeyCredentialOption(args.toString())).build();
                 manager.getCredentialAsync(host, options, request.signal, host.getMainExecutor(),
                         new CredentialManagerCallback<GetCredentialResponse, GetCredentialException>() {
                     @Override public void onResult(GetCredentialResponse response) {
-                        Credential credential = response.getCredential();
+                        Credential credential = response == null ? null : response.getCredential();
                         if (credential instanceof PublicKeyCredential) {
                             request.finish(((PublicKeyCredential) credential).getAuthenticationResponseJson(), null);
                         } else request.finish(null, "invalid_credential");
@@ -91,8 +108,8 @@ public final class Passkeys implements SurfacePlugin {
                                 : error instanceof NoCredentialException ? "no_credential" : "authentication_failed");
                     }
                 });
-            } else request.finish(null, "unknown_operation");
-        } catch (RuntimeException error) {
+            }
+        } catch (RuntimeException | LinkageError error) {
             request.finish(null, "credential_manager_unavailable");
         }
     }

@@ -4,10 +4,6 @@
 
 <p align="center"><strong>Passkeys via Android Credential Manager and Apple AuthenticationServices</strong></p>
 
-<p align="center">
-  <a href="https://packagist.org/packages/surfacephp/passkeys"><img alt="Packagist downloads" src="https://img.shields.io/packagist/dt/surfacephp/passkeys?style=flat-square&amp;logo=packagist"></a>
-</p>
-
 <p align="center"><a href="LICENSE">MIT</a> · <a href="https://opencollective.com/surfacephp">Sponsor SurfacePHP</a></p>
 
 Native passkey creation and sign-in using Android Credential Manager and
@@ -15,7 +11,8 @@ Apple AuthenticationServices. Requires a custom mobile build with SurfacePHP
 0.5.0+ and a WebAuthn backend. No Surface Go support.
 
 ```sh
-composer require surfacephp/passkeys
+# Run inside your project with the private catalog configured.
+surface plugin add passkeys
 ```
 
 ## Domain association
@@ -30,6 +27,22 @@ composer require surfacephp/passkeys
   with your team and bundle identifier under `webcredentials.apps`.
 
 Use your own domain and serve both association files over HTTPS without redirects.
+
+## Migration to 1.0.0
+
+Rebuild your Android client when updating. The PHP API is unchanged. On
+Android the bridge checks the request fields, response shape and matching
+credential IDs, including the list supplied to `authenticate`. Handle
+`invalid_request`, `invalid_credential`, `no_credential`, `busy`, `cancelled`,
+`credential_manager_unavailable`, `registration_failed`, `authentication_failed`
+and `timeout`. Closing the host cancels the Credential Manager request. Each
+operation has a four-minute deadline; use a fresh challenge for a retry.
+
+Rebuild the iOS and macOS app for the same deadline and allow-list checks.
+Start sign-in from an active window (`no_presenter`). If the host closes,
+pending authentication returns `host_closed`. Incomplete responses and IDs
+outside a nonempty allow-list return `invalid_credential`. Keep server-side
+verification in place.
 
 ## Usage
 
@@ -75,4 +88,14 @@ macOS 13+: build with `bash native/macos/build.sh /absolute/path/libsurface_plug
 
 ## Desktop support
 
-Build native/linux or native/windows with `SURFACE_PASSKEYS_RP_ID=login.example.com cargo build --release` for your own domain. The relying party is fixed at compile time. Windows uses the foreground window and WebAuthn API. Linux requires libfido2 1.17 development headers and a single attached security key with built-in user verification; no PIN prompt or account picker. Use only in trusted signed apps. The native client supplies the HTTPS origin; it is not proof of app identity. Always verify the challenge, RP, origin, flags and response on the server.
+For Linux and Windows, set `SURFACE_PASSKEYS_RP_ID=login.example.com` to
+your own lowercase relying party domain for `surface run` and `surface build`.
+The SDK packages this setting alongside the prebuilt plugin library. A custom
+Cargo build may still pin the RP ID; conflicting settings fail. Windows uses
+the foreground window and the system WebAuthn API. A missing system API
+reports `Windows WebAuthn unavailable` on either operation; it does not prevent
+the app from starting. Do not redistribute `webauthn.dll`. Linux requires libfido2 1.17 and a
+single attached security key with built-in user verification; no PIN prompt
+or account picker. Use only in trusted signed apps. The native client supplies
+the HTTPS origin; it cannot establish app identity. Always verify the challenge,
+RP, origin, flags and response on the server.

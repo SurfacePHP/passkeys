@@ -1,3 +1,8 @@
-Build native/linux or native/windows with `SURFACE_PASSKEYS_RP_ID=login.example.com cargo build --release` for your own domain. The relying party is fixed at compile time. Windows uses the foreground window and WebAuthn API. Linux requires libfido2 1.17 development headers and a single attached security key with built-in user verification; no PIN prompt or account picker. Use only in trusted signed apps. The native client supplies the HTTPS origin; it is not proof of app identity. Always verify the challenge, RP, origin, flags and response on the server.
+Set `SURFACE_PASSKEYS_RP_ID=login.example.com` to your own domain when building
+the application. A custom library may also pin the same domain at compile time.
+Windows requires the foreground window and a system WebAuthn API with
+cancellation support. When this API is absent the plugin loads and reports
+`Windows WebAuthn unavailable`. Do not ship `webauthn.dll` with the app.
+Always verify the challenge, RP, origin, flags and response on the server.
 
 Build with `cargo build --release --manifest-path native/windows/Cargo.toml`. Install the library in the SDK plugin cache for this target.
